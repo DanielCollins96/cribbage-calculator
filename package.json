@@ -7,7 +7,7 @@
     "doc": "docs"
   },
   "scripts": {
-    "test": "node --check script.js",
+    "test": "node --check script.js && node test.js",
     "dev": "vite --host 0.0.0.0"
   },
   "keywords": [

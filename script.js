@@ -10,25 +10,118 @@ const deck = suits.flatMap((suit) => ranks.map((rank, index) => ({
 })));
 const cardById = new Map(deck.map((card) => [card.id, card]));
 
+/*
+ * Weighted crib discard model (rank-odds approximation, not a full opponent simulation).
+ *
+ * Each table is indexed by card.order (1 = A ... 13 = K; index 0 unused) and normalized
+ * to a mean of 1.0 across the 13 ranks:
+ *   > 1.0 : discarded more often than uniform random
+ *   < 1.0 : held back more often than uniform random
+ *
+ * Weights are derived from standard cribbage discard tendencies:
+ *   - Throwing into an opponent's crib ("other"): strongly defensive, holding 5s, 4s,
+ *     3s, 6s, and Js (His Nobs / runs) while more willingly discarding K, Q, and A.
+ *   - Throwing into one's own crib ("own"): more willing to feed middle / crib-friendly
+ *     ranks (2, 3, 4, 6, 7, 8, and 5 relative to defensive play) while avoiding lone Ks/Qs/As.
+ *
+ * Player-count crib fill structure (your own discard stays fixed):
+ *   - 2 players (2 fill cards): opponent throws 2 cards. Modeled with base rank weights
+ *     plus pair-synergy modifiers (pair, 15-sum, adjacent ranks, 5-sum).
+ *   - 3 players (3 fill cards): 1 card dealt uniformly off the pack + 2 single-card discards
+ *     (mine: other + other + deck; other: own + other + deck).
+ *   - 4 players (3 fill cards): 3 single-card discards, no pack card
+ *     (mine: other + other + other; other: own + other + other).
+ */
+const singleDiscardWeights = {
+  //        -,    A,    2,    3,    4,    5,    6,    7,    8,    9,   10,    J,    Q,    K
+  own:   [0, 0.65, 1.15, 1.30, 1.10, 0.80, 1.20, 1.50, 1.40, 0.85, 0.85, 0.90, 0.70, 0.60],
+  other: [0, 1.25, 0.85, 0.60, 0.45, 0.05, 0.60, 1.05, 1.20, 1.15, 1.00, 0.60, 1.65, 2.55]
+};
+
+const pairDiscardWeights = {
+  //        -,    A,    2,    3,    4,    5,    6,    7,    8,    9,   10,    J,    Q,    K
+  own:   [0, 0.95, 1.05, 1.10, 0.85, 0.85, 1.05, 1.25, 1.20, 1.05, 0.90, 0.90, 0.90, 0.95],
+  other: [0, 1.30, 1.05, 0.80, 0.70, 0.09, 0.80, 1.12, 1.13, 1.05, 1.04, 0.72, 1.40, 1.80]
+};
+
+const pairDiscardModifiers = {
+  own:   { pair: 2.50, fifteen: 1.70, adjacent: 1.70, sumFive: 1.50 },
+  other: { pair: 0.35, fifteen: 0.20, adjacent: 0.65, sumFive: 0.40 }
+};
+
+function buildPairWeightTable(rankWeights, modifiers) {
+  const table = Array.from({ length: 14 }, () => new Float64Array(14));
+  for (let first = 1; first <= 13; first += 1) {
+    const firstVal = Math.min(first, 10);
+    for (let second = 1; second <= 13; second += 1) {
+      const secondVal = Math.min(second, 10);
+      let weight = rankWeights[first] * rankWeights[second];
+      if (first === second) weight *= modifiers.pair;
+      if (firstVal + secondVal === 15) weight *= modifiers.fifteen;
+      if (Math.abs(first - second) === 1) weight *= modifiers.adjacent;
+      if (firstVal + secondVal === 5) weight *= modifiers.sumFive;
+      table[first][second] = weight;
+    }
+  }
+  return table;
+}
+
+const pairCribWeightTables = {
+  own: buildPairWeightTable(pairDiscardWeights.own, pairDiscardModifiers.own),
+  other: buildPairWeightTable(pairDiscardWeights.other, pairDiscardModifiers.other)
+};
+
+function cribFillWeight(fillCards, players, owner) {
+  if (players === 2) {
+    const table = owner === "other" ? pairCribWeightTables.own : pairCribWeightTables.other;
+    return table[fillCards[0].order][fillCards[1].order];
+  }
+
+  const [c1, c2, c3] = fillCards;
+  const opp = singleDiscardWeights.other;
+  const own = singleDiscardWeights.own;
+  const o1 = opp[c1.order];
+  const o2 = opp[c2.order];
+  const o3 = opp[c3.order];
+
+  if (players === 4) {
+    if (owner === "mine") return o1 * o2 * o3;
+    const w1 = own[c1.order];
+    const w2 = own[c2.order];
+    const w3 = own[c3.order];
+    return w1 * o2 * o3 + o1 * w2 * o3 + o1 * o2 * w3;
+  }
+
+  // 3 players: 1 uniform deck card (weight 1) + 2 player discards
+  if (owner === "mine") {
+    return o2 * o3 + o1 * o3 + o1 * o2;
+  }
+  const w1 = own[c1.order];
+  const w2 = own[c2.order];
+  const w3 = own[c3.order];
+  return w1 * (o2 + o3) + w2 * (o1 + o3) + w3 * (o1 + o2);
+}
+
 let selected = [];
 let resultRenderToken = 0;
 const scoreRankCounts = new Int8Array(14);
 
-const deckEl = document.querySelector("#deck");
-const dealtCardsEl = document.querySelector("#dealtCards");
-const starterCardEl = document.querySelector("#starterCard");
-const playersSelect = document.querySelector("#playersSelect");
-const starterSelect = document.querySelector("#starterSelect");
-const cribInputs = [...document.querySelectorAll("input[name='cribOwner']")];
-const resultsBody = document.querySelector("#resultsBody");
-const summaryEl = document.querySelector("#summary");
-const resultMetaEl = document.querySelector("#resultMeta");
-const dealHintEl = document.querySelector("#dealHint");
-const randomDealButton = document.querySelector("#randomDealButton");
-const randomCutButton = document.querySelector("#randomCutButton");
-const scanHandButton = document.querySelector("#scanHandButton");
-const scanHandInput = document.querySelector("#scanHandInput");
-const scanStatusEl = document.querySelector("#scanStatus");
+const hasDom = typeof document !== "undefined";
+const deckEl = hasDom ? document.querySelector("#deck") : null;
+const dealtCardsEl = hasDom ? document.querySelector("#dealtCards") : null;
+const starterCardEl = hasDom ? document.querySelector("#starterCard") : null;
+const playersSelect = hasDom ? document.querySelector("#playersSelect") : null;
+const starterSelect = hasDom ? document.querySelector("#starterSelect") : null;
+const cribInputs = hasDom ? [...document.querySelectorAll("input[name='cribOwner']")] : [];
+const resultsBody = hasDom ? document.querySelector("#resultsBody") : null;
+const summaryEl = hasDom ? document.querySelector("#summary") : null;
+const resultMetaEl = hasDom ? document.querySelector("#resultMeta") : null;
+const dealHintEl = hasDom ? document.querySelector("#dealHint") : null;
+const randomDealButton = hasDom ? document.querySelector("#randomDealButton") : null;
+const randomCutButton = hasDom ? document.querySelector("#randomCutButton") : null;
+const scanHandButton = hasDom ? document.querySelector("#scanHandButton") : null;
+const scanHandInput = hasDom ? document.querySelector("#scanHandInput") : null;
+const scanStatusEl = hasDom ? document.querySelector("#scanStatus") : null;
 
 let yoloModelPromise = null;
 
@@ -46,8 +139,12 @@ const yoloLabels = [
   "QC", "QD", "QH", "QS"
 ];
 
+function playerCount() {
+  return Number(playersSelect.value);
+}
+
 function dealtCount() {
-  return playersSelect.value === "2" ? 6 : 5;
+  return playerCount() === 2 ? 6 : 5;
 }
 
 function discardCount() {
@@ -166,9 +263,15 @@ function averageHand(keep, remainingDeck, fixedStarter) {
   return total / remainingDeck.length;
 }
 
-async function averageCribAsync(discard, remainingDeck, fixedStarter, shouldContinue) {
+async function averageCribAsync(
+  discard,
+  remainingDeck,
+  fixedStarter,
+  shouldContinue,
+  players = discard.length === 2 ? 2 : 4,
+  owner = "mine"
+) {
   const fillCount = 4 - discard.length;
-  let total = 0;
   let iterations = 0;
   const cutScores = [];
   const cribHand = Array(4);
@@ -176,54 +279,159 @@ async function averageCribAsync(discard, remainingDeck, fixedStarter, shouldCont
     cribHand[index] = discard[index];
   }
 
+  const oppWeights = singleDiscardWeights.other;
+  const ownWeights = singleDiscardWeights.own;
+  const pairTable = owner === "other" ? pairCribWeightTables.own : pairCribWeightTables.other;
+
   async function maybeYield() {
-    if (iterations % 5000 !== 0) return true;
     await yieldToBrowser();
     return shouldContinue();
   }
 
   async function scoreStarter(starter) {
-    const starterTotal = total;
-    const starterIterations = iterations;
+    let weightedSum = 0;
+    let totalWeight = 0;
 
     if (fillCount === 2) {
       for (let first = 0; first < remainingDeck.length - 1; first += 1) {
         if (!shouldContinue()) return null;
-        if (remainingDeck[first].id === starter.id) continue;
-        cribHand[discard.length] = remainingDeck[first];
+        const firstCard = remainingDeck[first];
+        if (firstCard.id === starter.id) continue;
+        cribHand[discard.length] = firstCard;
+        const pairRow = pairTable[firstCard.order];
         for (let second = first + 1; second < remainingDeck.length; second += 1) {
-          if (remainingDeck[second].id === starter.id) continue;
-          cribHand[discard.length + 1] = remainingDeck[second];
-          total += scoreFiveCards(cribHand, starter, true);
+          const secondCard = remainingDeck[second];
+          if (secondCard.id === starter.id) continue;
+          cribHand[discard.length + 1] = secondCard;
+          const weight = pairRow[secondCard.order];
+          weightedSum += weight * scoreFiveCards(cribHand, starter, true);
+          totalWeight += weight;
           iterations += 1;
-          if (!(await maybeYield())) return null;
+          if (iterations % 5000 === 0 && !(await maybeYield())) return null;
         }
       }
       return {
         starter,
-        cribAvg: (total - starterTotal) / (iterations - starterIterations)
+        cribAvg: weightedSum / totalWeight
       };
     }
 
-    for (let first = 0; first < remainingDeck.length - 2; first += 1) {
-      if (!shouldContinue()) return null;
-      if (remainingDeck[first].id === starter.id) continue;
-      cribHand[discard.length] = remainingDeck[first];
-      for (let second = first + 1; second < remainingDeck.length - 1; second += 1) {
-        if (remainingDeck[second].id === starter.id) continue;
-        cribHand[discard.length + 1] = remainingDeck[second];
-        for (let third = second + 1; third < remainingDeck.length; third += 1) {
-          if (remainingDeck[third].id === starter.id) continue;
-          cribHand[discard.length + 2] = remainingDeck[third];
-          total += scoreFiveCards(cribHand, starter, true);
-          iterations += 1;
-          if (!(await maybeYield())) return null;
+    if (players === 4 && owner === "mine") {
+      for (let first = 0; first < remainingDeck.length - 2; first += 1) {
+        if (!shouldContinue()) return null;
+        const firstCard = remainingDeck[first];
+        if (firstCard.id === starter.id) continue;
+        cribHand[discard.length] = firstCard;
+        const o1 = oppWeights[firstCard.order];
+        for (let second = first + 1; second < remainingDeck.length - 1; second += 1) {
+          const secondCard = remainingDeck[second];
+          if (secondCard.id === starter.id) continue;
+          cribHand[discard.length + 1] = secondCard;
+          const o12 = o1 * oppWeights[secondCard.order];
+          for (let third = second + 1; third < remainingDeck.length; third += 1) {
+            const thirdCard = remainingDeck[third];
+            if (thirdCard.id === starter.id) continue;
+            cribHand[discard.length + 2] = thirdCard;
+            const weight = o12 * oppWeights[thirdCard.order];
+            weightedSum += weight * scoreFiveCards(cribHand, starter, true);
+            totalWeight += weight;
+            iterations += 1;
+            if (iterations % 5000 === 0 && !(await maybeYield())) return null;
+          }
+        }
+      }
+    } else if (players === 4) {
+      for (let first = 0; first < remainingDeck.length - 2; first += 1) {
+        if (!shouldContinue()) return null;
+        const firstCard = remainingDeck[first];
+        if (firstCard.id === starter.id) continue;
+        cribHand[discard.length] = firstCard;
+        const o1 = oppWeights[firstCard.order];
+        const w1 = ownWeights[firstCard.order];
+        for (let second = first + 1; second < remainingDeck.length - 1; second += 1) {
+          const secondCard = remainingDeck[second];
+          if (secondCard.id === starter.id) continue;
+          cribHand[discard.length + 1] = secondCard;
+          const o2 = oppWeights[secondCard.order];
+          const w2 = ownWeights[secondCard.order];
+          const o12 = o1 * o2;
+          const wo12 = w1 * o2 + o1 * w2;
+          for (let third = second + 1; third < remainingDeck.length; third += 1) {
+            const thirdCard = remainingDeck[third];
+            if (thirdCard.id === starter.id) continue;
+            cribHand[discard.length + 2] = thirdCard;
+            const thirdOrder = thirdCard.order;
+            const weight = wo12 * oppWeights[thirdOrder] + o12 * ownWeights[thirdOrder];
+            weightedSum += weight * scoreFiveCards(cribHand, starter, true);
+            totalWeight += weight;
+            iterations += 1;
+            if (iterations % 5000 === 0 && !(await maybeYield())) return null;
+          }
+        }
+      }
+    } else if (owner === "mine") {
+      // 3 players, own crib: 2 defensive discards + 1 uniform deck card
+      for (let first = 0; first < remainingDeck.length - 2; first += 1) {
+        if (!shouldContinue()) return null;
+        const firstCard = remainingDeck[first];
+        if (firstCard.id === starter.id) continue;
+        cribHand[discard.length] = firstCard;
+        const o1 = oppWeights[firstCard.order];
+        for (let second = first + 1; second < remainingDeck.length - 1; second += 1) {
+          const secondCard = remainingDeck[second];
+          if (secondCard.id === starter.id) continue;
+          cribHand[discard.length + 1] = secondCard;
+          const o2 = oppWeights[secondCard.order];
+          const o12 = o1 * o2;
+          const oSum = o1 + o2;
+          for (let third = second + 1; third < remainingDeck.length; third += 1) {
+            const thirdCard = remainingDeck[third];
+            if (thirdCard.id === starter.id) continue;
+            cribHand[discard.length + 2] = thirdCard;
+            const weight = o12 + oSum * oppWeights[thirdCard.order];
+            weightedSum += weight * scoreFiveCards(cribHand, starter, true);
+            totalWeight += weight;
+            iterations += 1;
+            if (iterations % 5000 === 0 && !(await maybeYield())) return null;
+          }
+        }
+      }
+    } else {
+      // 3 players, other crib: 1 owner discard + 1 defensive discard + 1 uniform deck card
+      for (let first = 0; first < remainingDeck.length - 2; first += 1) {
+        if (!shouldContinue()) return null;
+        const firstCard = remainingDeck[first];
+        if (firstCard.id === starter.id) continue;
+        cribHand[discard.length] = firstCard;
+        const o1 = oppWeights[firstCard.order];
+        const w1 = ownWeights[firstCard.order];
+        for (let second = first + 1; second < remainingDeck.length - 1; second += 1) {
+          const secondCard = remainingDeck[second];
+          if (secondCard.id === starter.id) continue;
+          cribHand[discard.length + 1] = secondCard;
+          const o2 = oppWeights[secondCard.order];
+          const w2 = ownWeights[secondCard.order];
+          const wo12 = w1 * o2 + w2 * o1;
+          const wSum12 = w1 + w2;
+          const oSum12 = o1 + o2;
+          for (let third = second + 1; third < remainingDeck.length; third += 1) {
+            const thirdCard = remainingDeck[third];
+            if (thirdCard.id === starter.id) continue;
+            cribHand[discard.length + 2] = thirdCard;
+            const thirdOrder = thirdCard.order;
+            const weight = wo12 + wSum12 * oppWeights[thirdOrder] + oSum12 * ownWeights[thirdOrder];
+            weightedSum += weight * scoreFiveCards(cribHand, starter, true);
+            totalWeight += weight;
+            iterations += 1;
+            if (iterations % 5000 === 0 && !(await maybeYield())) return null;
+          }
         }
       }
     }
+
     return {
       starter,
-      cribAvg: (total - starterTotal) / (iterations - starterIterations)
+      cribAvg: weightedSum / totalWeight
     };
   }
 
@@ -240,8 +448,14 @@ async function averageCribAsync(discard, remainingDeck, fixedStarter, shouldCont
     }
   }
 
+  // Starter/cut remains uniformly random across all unseen cards.
+  let starterAvgTotal = 0;
+  for (let index = 0; index < cutScores.length; index += 1) {
+    starterAvgTotal += cutScores[index].cribAvg;
+  }
+
   return {
-    cribAvg: total / iterations,
+    cribAvg: starterAvgTotal / cutScores.length,
     cutScores
   };
 }
@@ -755,6 +969,7 @@ async function renderResults(selectedCards, starter, token) {
 
   const selectedIds = new Set(selectedCards.map((card) => card.id));
   const remainingDeck = deck.filter((card) => !selectedIds.has(card.id));
+  const players = playerCount();
   const owner = cribOwner();
   const candidates = combinations(selectedCards, discardCount()).map((discard) => {
     const discardIds = new Set(discard.map((card) => card.id));
@@ -767,7 +982,14 @@ async function renderResults(selectedCards, starter, token) {
 
   for (let index = 0; index < candidates.length; index += 1) {
     const candidate = candidates[index];
-    const cribResult = await averageCribAsync(candidate.discard, candidate.cutDeck, starter, shouldContinue);
+    const cribResult = await averageCribAsync(
+      candidate.discard,
+      candidate.cutDeck,
+      starter,
+      shouldContinue,
+      players,
+      owner
+    );
     if (!shouldContinue() || cribResult === null) return;
     const cribAvg = cribResult.cribAvg;
     const net = owner === "mine" ? candidate.handAvg + cribAvg : candidate.handAvg - cribAvg;
@@ -879,23 +1101,42 @@ function formatCards(cards) {
   });
 }
 
-playersSelect.addEventListener("change", update);
-starterSelect.addEventListener("change", update);
-cribInputs.forEach((input) => input.addEventListener("change", update));
-randomDealButton.addEventListener("click", randomDeal);
-randomCutButton.addEventListener("click", randomCut);
-scanHandButton.addEventListener("click", () => scanHandInput.click());
-scanHandInput.addEventListener("change", () => scanHand(scanHandInput.files[0]));
-document.querySelector("#resetButton").addEventListener("click", () => {
-  selected = Array(dealtCount()).fill("");
-  starterSelect.value = "";
-  setScanStatus("");
-  update();
-});
-
-update();
-window.addEventListener("load", () => {
-  loadYoloModel().catch((error) => {
-    setScanStatus(error.message || "Card detector failed to load.", "error");
+if (hasDom) {
+  playersSelect.addEventListener("change", update);
+  starterSelect.addEventListener("change", update);
+  cribInputs.forEach((input) => input.addEventListener("change", update));
+  randomDealButton.addEventListener("click", randomDeal);
+  randomCutButton.addEventListener("click", randomCut);
+  scanHandButton.addEventListener("click", () => scanHandInput.click());
+  scanHandInput.addEventListener("change", () => scanHand(scanHandInput.files[0]));
+  document.querySelector("#resetButton").addEventListener("click", () => {
+    selected = Array(dealtCount()).fill("");
+    starterSelect.value = "";
+    setScanStatus("");
+    update();
   });
-});
+
+  update();
+  window.addEventListener("load", () => {
+    loadYoloModel().catch((error) => {
+      setScanStatus(error.message || "Card detector failed to load.", "error");
+    });
+  });
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = {
+    ranks,
+    suits,
+    deck,
+    cardById,
+    singleDiscardWeights,
+    pairDiscardWeights,
+    pairDiscardModifiers,
+    pairCribWeightTables,
+    cribFillWeight,
+    scoreFiveCards,
+    averageHand,
+    averageCribAsync
+  };
+}
