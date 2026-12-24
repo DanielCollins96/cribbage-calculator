@@ -47,6 +47,15 @@ Crib averages use a rank-odds approximation for intelligent discards rather than
 
 See `singleDiscardWeights`, `pairDiscardWeights`, and `pairDiscardModifiers` in [script.js](script.js) for the full tables.
 
+## Deploy
+
+There is no build step. A push to `main` runs [`.github/workflows/pages-deploy.yml`](.github/workflows/pages-deploy.yml), which tests the calculator and deploys the static files to the Cloudflare Pages project `cribbage-calc`.
+
+The workflow needs two repository secrets:
+
+- `CLOUDFLARE_API_TOKEN`: a token with Account, Cloudflare Pages, Edit
+- `CLOUDFLARE_ACCOUNT_ID`: the Cloudflare account ID
+
 ## Files
 
 - [index.html](index.html): App markup.
