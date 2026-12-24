@@ -33,10 +33,25 @@ The `Net` column accounts for crib ownership:
 - Your crib: `hand average + crib average`
 - Other crib: `hand average - crib average`
 
+## Crib Weighting Model
+
+Crib averages use a rank-odds approximation for intelligent discards rather than treating unseen crib fill cards as uniformly random (and without running a full opponent-hand simulation):
+
+- Your own discarded cards stay fixed, and the starter/cut card stays uniformly random among all unseen cards.
+- Other players' discards are weighted by rank (normalized around `1.0`, where values above `1.0` are discarded more often than uniform random and values below `1.0` are held back, such as keeping `5`s out of an opponent's crib while more readily discarding `K`, `Q`, or `A`). Every legal fill remains included with positive weight.
+- Ownership changes the weights: a player throwing into their own crib is more willing to discard useful crib cards (`2`–`8`, `5`, `J`), while a player throwing into an opponent's crib discards defensively.
+- Player counts follow the actual crib fill structure:
+  - **2 players**: 2 opponent-discarded cards, weighted by rank plus pair-synergy modifiers (pairs, 15-sums, adjacent ranks, and 5-sums).
+  - **3 players**: 2 other-player discards (weighted by rank and ownership) plus 1 card dealt uniformly off the pack.
+  - **4 players**: 3 other-player discards (weighted by rank and ownership), with no extra pack card.
+
+See `singleDiscardWeights`, `pairDiscardWeights`, and `pairDiscardModifiers` in [script.js](script.js) for the full tables.
+
 ## Files
 
 - [index.html](index.html): App markup.
 - [styles.css](styles.css): Layout and visual styling.
-- [script.js](script.js): Cribbage scoring, random deal/cut logic, and UI behavior.
+- [script.js](script.js): Cribbage scoring, weighted crib model, random deal/cut logic, and UI behavior.
+- [test.js](test.js): Node verification checks for hand averages and weighted crib behavior.
 - [docs/screenshot.svg](docs/screenshot.svg): README preview image.
 - [models/README.md](models/README.md): Card detector source, export notes, and image processing pipeline.
